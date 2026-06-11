@@ -62,9 +62,9 @@ def test_vault_index_round_trip(vault_index: VaultIndex) -> None:
     assert exact[0].path == "/notes/a.md"
     assert exact[0].match_quality == "exact"
 
-    partial = vault_index.search("phoenix missingterm")
+    partial = vault_index.search("budget missingterm")
     assert len(partial) == 1
-    assert partial[0].path == "/notes/b.md"
+    assert partial[0].path == "/notes/a.md"
     assert partial[0].match_quality == "partial"
 
     scoped = vault_index.search("project", path_filter="/notes")
