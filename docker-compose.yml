@@ -1,0 +1,20 @@
+services:
+  seafile-vault-mcp:
+    build: .
+    container_name: seafile-vault-mcp
+    restart: unless-stopped
+    ports:
+      - "${MCP_PORT:-8000}:8000"
+    environment:
+      SEAFILE_URL: ${SEAFILE_URL}
+      SEAFILE_TOKEN: ${SEAFILE_TOKEN}
+      SEAFILE_REPO_ID: ${SEAFILE_REPO_ID}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
+      MCP_HOST: ${MCP_HOST:-0.0.0.0}
+      MCP_PORT: ${MCP_PORT:-8000}
+      INDEX_DB_PATH: ${INDEX_DB_PATH:-/data/index.db}
+    volumes:
+      - vault-index:/data
+
+volumes:
+  vault-index:
