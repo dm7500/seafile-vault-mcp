@@ -59,7 +59,7 @@ http://<your-host>:8000/mcp
 | `create_directory` | Create a directory (with parent dirs) |
 | `delete_file` | Delete a file or empty directory |
 | `list_directory` | List directory entries with name, type, size, mtime |
-| `search_vault` | FTS5 full-text search with optional path filter |
+| `search_vault` | FTS5 full-text search with optional path filter and `match_quality` |
 
 ## Getting a Seafile API token
 
@@ -116,6 +116,7 @@ Claude will connect over Streamable HTTP. The server accepts `GET`, `POST`, and 
 | `MCP_HOST` | No | `0.0.0.0` | Host interface to bind |
 | `MCP_PORT` | No | `8000` | Port to listen on |
 | `INDEX_DB_PATH` | No | `/data/index.db` | Path to the SQLite FTS5 index file |
+| `MCP_ALLOWED_ORIGINS` | No | *(none)* | Comma-separated CORS origins for browser clients |
 
 ## Local development (without Docker)
 
@@ -138,16 +139,27 @@ python server.py
 On first startup the server walks the entire configured library and indexes plain-text files (`.md`, `.txt`, `.py`, `.json`, `.yaml`, and similar formats).
 
 - The index is stored at `INDEX_DB_PATH` (persisted via the Docker `/data` volume).
+- Library walks use a single recursive directory listing (`recursive=1`) when the Seafile server supports it.
 - A background thread polls Seafile every 60 seconds and re-indexes changed files.
 - Writes and deletes update the index immediately.
 
+`search_vault` uses a two-pass strategy: multi-word queries first require **all** terms to match (`match_quality: "exact"`). If that returns no results, it falls back to matching **any** term (`match_quality: "partial"`).
+
 Only the single library identified by `SEAFILE_REPO_ID` is accessible — not your full Seafile account.
+
+## Running tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
 ## Security notes
 
 - Use a long, random `MCP_AUTH_TOKEN` and terminate TLS at a reverse proxy.
 - The server exposes one Seafile library only; repo ID and token are fixed at deploy time.
 - Seafile credentials are read from environment variables and are not written to logs.
+- CORS is disabled by default. Set `MCP_ALLOWED_ORIGINS` only if you need browser-based MCP clients.
 
 ## Project layout
 
@@ -159,7 +171,10 @@ seafile-vault-mcp/
   Dockerfile
   docker-compose.yml
   .env.example
+  requirements-dev.txt
+  tests/
   README.md
+  LICENSE
 ```
 
 ## License

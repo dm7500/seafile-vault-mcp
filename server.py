@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -22,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 
-from index import VaultIndex, decode_text_content, is_text_file
+from index import VaultIndex, decode_text_content
 from seafile import (
     SeafileAuthError,
     SeafileClient,
@@ -31,6 +33,7 @@ from seafile import (
     SeafileUploadError,
     SyncSeafileClient,
     normalize_path,
+    split_parent_and_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,7 +78,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         if not auth_header.startswith("Bearer "):
             return JSONResponse({"error": "Missing or invalid Authorization header"}, status_code=401)
         token = auth_header.removeprefix("Bearer ").strip()
-        if token != self.expected_token:
+        if not hmac.compare_digest(token, self.expected_token):
             return JSONResponse({"error": "Invalid bearer token"}, status_code=401)
         return await call_next(request)
 
@@ -167,6 +170,8 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         stop_event.set()
         if poll_thread.is_alive():
             poll_thread.join(timeout=5)
+        await seafile.close()
+        sync_client.close()
         logger.info("Seafile Vault MCP server shut down")
 
 
@@ -203,13 +208,9 @@ async def read_file(path: str, ctx: Context) -> str:
     except SeafileError as exc:
         return f"Error reading {path}: {exc}"
 
-    if is_text_file(path):
-        text = decode_text_content(data)
-        if text is not None:
-            return text
-
-    if decode_text_content(data) is not None:
-        return data.decode("utf-8")
+    text = decode_text_content(data)
+    if text is not None:
+        return text
 
     size = len(data)
     return (
@@ -229,7 +230,16 @@ async def write_file(ctx: Context, path: str, content: str, overwrite: bool = Tr
     path = normalize_path(path)
     try:
         await app.seafile.write_file(path, content, overwrite=overwrite)
-        await app.index.index_file_async(app.seafile, path)
+        modified_time = int(time.time())
+        try:
+            parent_dir, filename = split_parent_and_name(path)
+            entries = await app.seafile.list_directory(parent_dir)
+            match = next((entry for entry in entries if entry.name == filename), None)
+            if match is not None:
+                modified_time = match.modified_time
+        except SeafileError:
+            pass
+        app.index.index_content(path, content, modified_time)
         return f"Successfully wrote {path}"
     except SeafileNotFoundError:
         return f"Error: parent directory not found for {path}"
@@ -316,6 +326,7 @@ async def search_vault(
                 "path": result.path,
                 "snippet": result.snippet,
                 "modified_time": result.modified_time,
+                "match_quality": result.match_quality,
             }
             for result in results
         ]
@@ -323,8 +334,15 @@ async def search_vault(
         return [{"error": f"Search failed: {exc}"}]
 
 
+def _parse_allowed_origins() -> list[str]:
+    raw = os.environ.get("MCP_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return []
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
 def create_app() -> Starlette:
-    """Build the Starlette ASGI application with auth and CORS middleware."""
+    """Build the Starlette ASGI application with auth and optional CORS middleware."""
     mcp_auth_token = _require_env("MCP_AUTH_TOKEN")
 
     @contextlib.asynccontextmanager
@@ -332,16 +350,21 @@ def create_app() -> Starlette:
         async with mcp.session_manager.run():
             yield
 
-    middleware = [
-        Middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_methods=["GET", "POST", "DELETE"],
-            allow_headers=["*"],
-            expose_headers=["Mcp-Session-Id"],
-        ),
+    middleware: list[Middleware] = [
         Middleware(BearerAuthMiddleware, expected_token=mcp_auth_token),
     ]
+    allowed_origins = _parse_allowed_origins()
+    if allowed_origins:
+        middleware.insert(
+            0,
+            Middleware(
+                CORSMiddleware,
+                allow_origins=allowed_origins,
+                allow_methods=["GET", "POST", "DELETE"],
+                allow_headers=["*"],
+                expose_headers=["Mcp-Session-Id"],
+            ),
+        )
 
     return Starlette(
         routes=[Mount("/", app=mcp.streamable_http_app())],

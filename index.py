@@ -8,9 +8,9 @@ import re
 import sqlite3
 import threading
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Literal
 
-from seafile import Dirent, SeafileClient, SyncSeafileClient
+from seafile import Dirent, SyncSeafileClient
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +66,15 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 
+MatchQuality = Literal["exact", "partial"]
+
+
 @dataclass(frozen=True)
 class SearchResult:
     path: str
     snippet: str
     modified_time: int
+    match_quality: MatchQuality
 
 
 def is_text_file(path: str) -> bool:
@@ -88,12 +92,29 @@ def decode_text_content(data: bytes) -> str | None:
         return None
 
 
-def build_fts_query(query: str) -> str:
-    """Convert a user query into a safe FTS5 MATCH expression."""
-    tokens = re.findall(r"\w+", query, flags=re.UNICODE)
+def _extract_tokens(query: str) -> list[str]:
+    return re.findall(r"\w+", query, flags=re.UNICODE)
+
+
+def build_fts_and_query(query: str) -> str:
+    """Convert a user query into an FTS5 AND match (all tokens required)."""
+    tokens = _extract_tokens(query)
+    if not tokens:
+        return '""'
+    return " ".join(f'"{token}"' for token in tokens)
+
+
+def build_fts_or_query(query: str) -> str:
+    """Convert a user query into an FTS5 OR match (any token matches)."""
+    tokens = _extract_tokens(query)
     if not tokens:
         return '""'
     return " OR ".join(f'"{token}"' for token in tokens)
+
+
+def build_fts_query(query: str) -> str:
+    """Alias for OR query (partial-match fallback)."""
+    return build_fts_or_query(query)
 
 
 class VaultIndex:
@@ -170,8 +191,12 @@ class VaultIndex:
             finally:
                 conn.close()
 
-    def search(self, query: str, path_filter: str | None = None) -> list[SearchResult]:
-        fts_query = build_fts_query(query)
+    def _execute_search(
+        self,
+        fts_query: str,
+        path_filter: str | None,
+        match_quality: MatchQuality,
+    ) -> list[SearchResult]:
         sql = """
             SELECT
                 path,
@@ -200,11 +225,20 @@ class VaultIndex:
                         path=row["path"],
                         snippet=row["snippet"],
                         modified_time=int(row["modified_time"]),
+                        match_quality=match_quality,
                     )
                     for row in rows
                 ]
             finally:
                 conn.close()
+
+    def search(self, query: str, path_filter: str | None = None) -> list[SearchResult]:
+        exact_results = self._execute_search(
+            build_fts_and_query(query), path_filter, "exact"
+        )
+        if exact_results:
+            return exact_results
+        return self._execute_search(build_fts_or_query(query), path_filter, "partial")
 
     def index_file(
         self,
@@ -292,34 +326,9 @@ class VaultIndex:
             finally:
                 conn.close()
 
-    async def index_file_async(
-        self,
-        client: SeafileClient,
-        path: str,
-        *,
-        modified_time: int | None = None,
-    ) -> None:
-        """Index one file using the async Seafile client (for write operations)."""
+    def index_content(self, path: str, content: str, modified_time: int) -> None:
+        """Index in-memory text content without downloading from Seafile."""
         if not is_text_file(path):
             self.remove(path)
             return
-
-        try:
-            raw = await client.read_file_bytes(path)
-        except Exception as exc:
-            logger.warning("Failed to index %s after write: %s", path, exc)
-            return
-
-        content = decode_text_content(raw)
-        if content is None:
-            self.remove(path)
-            return
-
-        if modified_time is None:
-            parent = os.path.dirname(path) or "/"
-            name = os.path.basename(path)
-            entries = await client.list_directory(parent)
-            match = next((e for e in entries if e.name == name), None)
-            modified_time = match.modified_time if match else 0
-
         self.upsert(path, content, modified_time)
